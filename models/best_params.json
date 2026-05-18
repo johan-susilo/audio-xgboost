@@ -1,10 +1,10 @@
 {
-    "xgb_n_estimators": 55,
-    "xgb_learning_rate": 0.01623737771798428,
-    "xgb_max_depth": 2,
-    "xgb_subsample": 0.5123558936508483,
-    "cat_iterations": 361,
-    "cat_learning_rate": 0.05533254327066213,
-    "cat_depth": 7,
-    "cat_l2_leaf_reg": 5.376829560453177
+    "xgb_n_estimators": 81,
+    "xgb_learning_rate": 0.08416414738046768,
+    "xgb_max_depth": 4,
+    "xgb_subsample": 0.6055184383791519,
+    "cat_iterations": 376,
+    "cat_learning_rate": 0.10460798085396478,
+    "cat_depth": 3,
+    "cat_l2_leaf_reg": 5.857543829078725
 }

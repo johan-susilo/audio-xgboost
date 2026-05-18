@@ -9,6 +9,7 @@ import warnings
 import logging
 import json
 from pathlib import Path
+from sklearn.linear_model import Ridge
 
 warnings.filterwarnings('ignore')
 optuna.logging.enable_propagation()
@@ -80,40 +81,41 @@ def objective(trial):
     "random_seed": 42
   }
   
-  
-  
   gkf = GroupKFold(n_splits=5)
-  xgb_model = XGBRegressor(**xgb_params)
-  cat_model = CatBoostRegressor(**cat_params)
-  rmse_scores = []
   
+  oof_xgb = np.zeros(len(X))
+  oof_cat = np.zeros(len(X))
   
   # evaluate the parameters using our GroupKFold strategy
   for train_idx, test_idx in gkf.split(X, y, groups):
-    
-      X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-      y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-      
-      # new model instances for every fold
-      m_xgb = XGBRegressor(**xgb_params)
-      m_cat = CatBoostRegressor(**cat_params)
-      
-      m_xgb.fit(X_train, y_train)
-      m_cat.fit(X_train, y_train)
-        
-      # mathematically average their predictions
-      preds = (m_xgb.predict(X_test) + m_cat.predict(X_test)) / 2.0
-      rmse_scores.append(np.sqrt(mean_squared_error(y_test, preds)))
-      
-  # return the Average RMSE. Optuna's goal is to make this number as small as possible.
-  return np.mean(rmse_scores)
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train = y.iloc[train_idx]
+
+    m_xgb = XGBRegressor(**xgb_params)
+    m_cat = CatBoostRegressor(**cat_params)
+
+    m_xgb.fit(X_train, y_train)
+    m_cat.fit(X_train, y_train)
+
+    oof_xgb[test_idx] = m_xgb.predict(X_test)
+    oof_cat[test_idx] = m_cat.predict(X_test)
+
+  # stack exactly as train.py does — Ridge meta-model
+  meta = Ridge()
+  meta.fit(np.column_stack([oof_xgb, oof_cat]), y)
+  final_preds = meta.predict(np.column_stack([oof_xgb, oof_cat]))
+  return np.sqrt(mean_squared_error(y, final_preds))
   
 if __name__ == "__main__":
   try:
     logger.info("Starting Optuna Hyperparameter Search...")
 
-    study = optuna.create_study(direction="minimize", study_name="xgboost_debiasing")
-    study.optimize(objective, n_trials=50) 
+    study = optuna.create_study(
+    direction="minimize",
+    study_name="xgboost_debiasing",
+    pruner=optuna.pruners.MedianPruner(n_warmup_steps=10)
+    )
+    study.optimize(objective, n_trials=200) 
     
     logger.info("Optimization Complete!")
     logger.info(f"Best RMSE Score: {study.best_value:.3f} Hz")

@@ -30,3 +30,6 @@ mlruns/
 mlflow.db
 catboost_info
 models_old
+models_2
+
+train_old.py

@@ -17,6 +17,8 @@ from sklearn.linear_model import Ridge
 from sklearn.model_selection import GroupKFold
 from sklearn.metrics import mean_squared_error, r2_score
 from pathlib import Path
+from sklearn.model_selection import cross_val_predict
+from sklearn.utils import resample
 
 # suppress some pandas/xgboost warnings for cleaner output
 warnings.filterwarnings('ignore')
@@ -42,6 +44,8 @@ def train_debiasing_model(parquet_path: str):
   logger.info("Initializing ML Training Pipeline...")
   
   df = pd.read_parquet(parquet_path)
+  assert 'target_f0_delta' in df.columns, \
+    "target_f0_delta missing — run ETL pipeline first"
   
   # convert text columns to Pandas "category" type
   categorical_cols = ['sex', 'smartphone_model_noisy', 'task']
@@ -59,13 +63,13 @@ def train_debiasing_model(parquet_path: str):
         'smartphone_model_noisy', 
         'task'
     ]
-  target = ['target_f0_delta']
+  target = 'target_f0_delta'
   
   # drop rows where our target or features are NaN
-  df_clean = df.dropna(subset=features + target).copy()
+  df_clean = df.dropna(subset=features + [target]).copy()
   
   X = df_clean[features]
-  y = df_clean[target].values.ravel() # ridge requires 1D
+  y = df_clean[target].values # ridge requires 1D
   groups = df_clean['student_id'] # to prevent biometric data leakage
   
   # mlops setup experiment
@@ -112,13 +116,30 @@ def train_debiasing_model(parquet_path: str):
     meta_model = Ridge()
     
     meta_model.fit(meta_X, y)
-    final_delta_preds = meta_model.predict(meta_X)
     
+    # use cross_val_predict so Ridge never evaluates on its own training data
+    meta_cv_preds = cross_val_predict(Ridge(), meta_X, y, cv=5)
+    final_delta_preds = meta_cv_preds
+
     predicted_absolute_f0 = X['f0_mean_noisy'].values + final_delta_preds.ravel()
     true_absolute_f0 = df_clean['f0_mean_clean']
-    
+
     final_rmse = np.sqrt(mean_squared_error(true_absolute_f0, predicted_absolute_f0))
     final_r2 = r2_score(true_absolute_f0, predicted_absolute_f0)
+    
+    # add bootstrapped confidence intervals
+    n_boot = 1000
+    boot_r2, boot_rmse = [], []
+    rng = np.random.RandomState(42)
+    for _ in range(n_boot):
+        idx = resample(range(len(true_absolute_f0)), random_state=rng)
+        boot_r2.append(r2_score(
+            true_absolute_f0.iloc[idx], predicted_absolute_f0[idx]))
+        boot_rmse.append(np.sqrt(mean_squared_error(
+            true_absolute_f0.iloc[idx], predicted_absolute_f0[idx])))
+
+    r2_ci   = (np.percentile(boot_r2,   2.5), np.percentile(boot_r2,   97.5))
+    rmse_ci = (np.percentile(boot_rmse, 2.5), np.percentile(boot_rmse, 97.5))
     
     # ---------------------------------------------------
     # REVISED EVAL_DF (Includes original noisy baseline)
@@ -146,11 +167,15 @@ def train_debiasing_model(parquet_path: str):
         mlflow.log_metric(f"rmse_sex_{sex_val.lower()}", rmse_subset)
     
     logger.info("✅ Cross-Validation Complete.")
-    logger.info(f"Final R2: {final_r2:.3f}")
-    logger.info(f"Final RMSE: {final_rmse:.3f} Hz")
-    
-    mlflow.log_metric("final_r2", final_r2)
-    mlflow.log_metric("final_rmse", final_rmse)
+    logger.info(f"Final R²   = {final_r2:.3f} [95% CI: {r2_ci[0]:.3f}–{r2_ci[1]:.3f}]")
+    logger.info(f"Final RMSE = {final_rmse:.3f} Hz [95% CI: {rmse_ci[0]:.3f}–{rmse_ci[1]:.3f} Hz]")
+
+    mlflow.log_metric("final_r2",    final_r2)
+    mlflow.log_metric("final_rmse",  final_rmse)
+    mlflow.log_metric("r2_ci_lower",   r2_ci[0])
+    mlflow.log_metric("r2_ci_upper",   r2_ci[1])
+    mlflow.log_metric("rmse_ci_lower", rmse_ci[0])
+    mlflow.log_metric("rmse_ci_upper", rmse_ci[1])
     
     logger.info("Retraining base models on 100% of the data for production...")
     final_xgb = XGBRegressor(**xgb_params)
@@ -175,15 +200,15 @@ def train_debiasing_model(parquet_path: str):
     # ---------------------------------------------------
     # FEATURE IMPORTANCE
     # ---------------------------------------------------
-    importances = final_xgb.feature_importances_
-    feature_names = X.columns
-    
-    fi_df = pd.DataFrame({'Feature': feature_names, 'Importance': importances})
+    gain_scores = final_xgb.get_booster().get_score(importance_type='gain')
+    fi_df = pd.DataFrame(
+        list(gain_scores.items()), columns=['Feature', 'Importance']
+    )
     fi_df = fi_df.sort_values(by='Importance', ascending=True)
     
     plt.figure(figsize=(10,6))
     plt.barh(fi_df['Feature'], fi_df['Importance'], color='#00a699')
-    plt.xlabel('Relative Importance (Weight)')
+    plt.xlabel('Relative Importance (Gain)')
     plt.title('How the AI Corrects Smartphone Audio (Feature Importance)')
     plt.tight_layout()
     
@@ -192,6 +217,7 @@ def train_debiasing_model(parquet_path: str):
     mlflow.log_artifact(str(plot_path))
     plt.close()
     logger.info(f"Feature Importance chart saved to {plot_path} and logged to MLflow!")
+    
     
     # ---------------------------------------------------
     # RESIDUAL PLOT
@@ -247,6 +273,41 @@ def train_debiasing_model(parquet_path: str):
     plt.savefig(box_path)
     mlflow.log_artifact(str(box_path))
     plt.close()
+
+    # ---------------------------------------------------
+    # Add sex-stratified residual plot
+    # ---------------------------------------------------
+    
+    
+    logger.info("Generating Plot: Sex-Stratified Residuals...")
+    eval_df['residual'] = eval_df['pred_f0'] - eval_df['true_f0']
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+    unique_sexes = eval_df['sex'].astype(str).unique()
+    logger.info(f"Sex values found in eval_df: {unique_sexes}")
+    eval_df['sex'] = eval_df['sex'].astype(str)  # ensure plain strings
+    for ax, sex_val, color in zip(axes, sorted(unique_sexes), ['steelblue', 'salmon']):
+        mask = eval_df['sex'] == sex_val
+        ax.scatter(
+            eval_df.loc[mask, 'true_f0'],
+            eval_df.loc[mask, 'residual'],
+            alpha=0.4, color=color, s=20
+        )
+        ax.axhline(0, color='red', linestyle='--')
+        ax.set_xlabel('True F0 (Hz)')
+        ax.set_ylabel('Residual (Predicted - True) Hz')
+        ax.set_title(f'Residuals — {sex_val} speakers')
+        ax.set_xlim(75, 420)
+
+    plt.suptitle('Sex-Stratified Residual Analysis', fontsize=13)
+    plt.tight_layout()
+
+    sex_resid_path = Path("models/residuals_by_sex.png")
+    plt.savefig(sex_resid_path)
+    mlflow.log_artifact(str(sex_resid_path))
+    plt.close()
+    logger.info(f"Sex-stratified residual plot saved to {sex_resid_path}")
+    
 
     # ---------------------------------------------------
     # Before vs. After Correction (Density Plot)
